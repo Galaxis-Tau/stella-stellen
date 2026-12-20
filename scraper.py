@@ -104,7 +104,7 @@ def get(session, url):
     try:
         r = session.get(url, headers=HEADERS, timeout=30)
         r.raise_for_status()
-        r.encoding = "iso-8859-1"
+        r.encoding = "utf-8"
         return BeautifulSoup(r.text, "html.parser")
     except Exception as e:
         print(f"  ⚠ GET: {e}")
@@ -114,7 +114,7 @@ def post(session, url, data):
     try:
         r = session.post(url, data=data, headers=HEADERS, timeout=30)
         r.raise_for_status()
-        r.encoding = "iso-8859-1"
+        r.encoding = "utf-8"
         return BeautifulSoup(r.text, "html.parser")
     except Exception as e:
         print(f"  ⚠ POST: {e}")
