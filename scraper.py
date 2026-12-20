@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-STELLA NRW Stellenscraper – Version 6
+STELLA NRW Stellenscraper – Version 7
 - Vollständiger Zellentext Spalte 0 (ganzer <td>-Inhalt sauber)
 - Geocoding auf Schulebene: Schulname + Ort → genaue Koordinaten
 - Radius 25 km um Dortmund
@@ -383,8 +383,8 @@ def parse_und_alle(session, basis_url, kategorie_id, ergebnis_soup=None):
     gesehen = set()
     unique  = []
     for s in stellen:
-        key = s["url"] or (s["titel"] + s["ort"])
-        if key and key not in gesehen:
+        key = stelle_key(s)
+        if key not in gesehen:
             gesehen.add(key)
             unique.append(s)
     return unique
@@ -466,7 +466,7 @@ def setze_first_seen(stellen, mapping):
 # ── Hauptprogramm ─────────────────────────────────────────────────────────────
 
 def main():
-    print(f"\n🔍 STELLA NRW Scraper v6 — {datetime.now().strftime('%d.%m.%Y %H:%M')}")
+    print(f"\n🔍 STELLA NRW Scraper v7 — {datetime.now().strftime('%d.%m.%Y %H:%M')}")
     print("=" * 60)
 
     first_seen_map = lade_first_seen()
