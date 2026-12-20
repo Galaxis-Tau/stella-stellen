@@ -18,7 +18,7 @@ from bs4 import BeautifulSoup
 
 # ── Konfiguration ─────────────────────────────────────────────────────────────
 
-BASE        = "https://www.schulministerium.nrw.de"
+BASE        = "https://apps.schulministerium.nrw.de"
 START_URL   = BASE + "/BiPo/Stella"
 OUTPUT_FILE = "docs/stellen.json"
 SEEN_FILE   = "docs/first_seen.json"
