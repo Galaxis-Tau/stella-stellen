@@ -443,7 +443,7 @@ function karteHTML(s,idx){
           ${s.besoldung?`<div class="detail-row"><span class="detail-label">Besoldung</span><span class="detail-value">${esc(s.besoldung)}</span></div>`:""}
           ${s.besetzung?`<div class="detail-row"><span class="detail-label">Besetzung</span><span class="detail-value">${esc(s.besetzung)}</span></div>`:""}
           ${firstSeenHTML}
-          ${s.url?`<div class="detail-row"><span class="detail-label">Link</span><a class="card-link" href="${esc(s.url)}" target="_blank" rel="noopener">Auf STELLA ansehen ↗</a></div>`:""}
+          ${s.url?`<div class="detail-row"><span class="detail-label">Link</span><a class="card-link" href="${esc(s.url)}" target="_blank" rel="noopener">STELLA öffnen ↗</a><span style="font-size:11px;color:var(--ink3);margin-left:6px;">dort unter „${esc(KAT_LABEL[kat]||kat)}" suchen</span></div>`:""}
         </div>
       </div>
     </article>`;
@@ -533,8 +533,10 @@ function renderKarte(){
     const farbe=KAT_FARBE[kat]||"#555";
     const radius=Math.min(6+stellen.length*1.5,14);
 
+    const genau=stellen.every(s=>s.geo_genau);
     const marker=L.circleMarker([lat,lon],{
-      radius,color:farbe,fillColor:farbe,fillOpacity:.85,weight:2
+      radius,color:farbe,fillColor:farbe,fillOpacity:genau?.85:.15,weight:2,
+      dashArray:genau?null:"3 3"
     }).addTo(karte);
 
     const popupHTML=stellen.map(s=>`
@@ -549,6 +551,7 @@ function renderKarte(){
       <div style="font-family:sans-serif;max-width:260px;">
         <strong style="font-size:13px;">${esc(ort)}</strong>
         <span style="font-size:11px;color:#888;margin-left:6px;">${stellen.length} Stelle(n)</span>
+        ${genau?"":'<div style="font-size:11px;color:#888;margin-top:2px;">Position = Ortsmitte (Schule nicht genau gefunden)</div>'}
         <div style="margin-top:6px;">${popupHTML}</div>
       </div>`,{maxWidth:280}
     );

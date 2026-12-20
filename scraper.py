@@ -11,6 +11,7 @@ import json
 import re
 import time
 import os
+import hashlib
 from datetime import datetime, date
 
 import requests
@@ -22,6 +23,8 @@ BASE        = "https://apps.schulministerium.nrw.de"
 START_URL   = BASE + "/BiPo/Stella"
 OUTPUT_FILE = "docs/stellen.json"
 SEEN_FILE   = "docs/first_seen.json"
+GEO_FILE    = "docs/geocache.json"
+STELLA_URL  = BASE + "/BiPo/Stella"   # stabiler Link; Detail-Links sind sitzungsgebunden
 
 DORTMUND_ORT_VALUE = "913000"
 RADIUS_KM          = "25"
@@ -38,64 +41,119 @@ HEADERS = {
 }
 
 # ── Geocoding ─────────────────────────────────────────────────────────────────
+# Ablauf: Cache (docs/geocache.json) -> Nominatim mit schrittweise verkürztem
+# Schulnamen -> Fallback Ortsmitte (genau=False). Es werden nur Treffer gecacht.
 
-_geo_cache = {}
+GEO_UA = "stella-stellen-scraper/7.0 (+https://github.com/Galaxis-Tau/stella-stellen)"
+NOISE = {"städt.", "städtische", "städtischer", "städtisches", "städtisch",
+         "gem.", "kath.", "ev.", "evang.", "der", "des", "die", "stadt",
+         "kreises", "mit", "dem", "und", "u."}
+STOP = re.compile(r"(Förderschwerpunkt|Primarstufe|Sekundarstufe|Schulverbund|Schulverb\.|Teilst\.)")
 
-def geo_suche(query: str) -> tuple:
-    """Sucht via Nominatim. Gibt (lat, lon) oder (None, None) zurück."""
-    key = query.strip().lower()
+# Notfall-Koordinaten (Ortsmitte), falls Nominatim blockt
+ORTE = {
+    "dortmund": (51.5136, 7.4653), "bochum": (51.4818, 7.2162), "herne": (51.5369, 7.2197),
+    "recklinghausen": (51.6141, 7.1974), "hagen": (51.3671, 7.4633), "witten": (51.4439, 7.3350),
+    "unna": (51.5353, 7.6886), "lünen": (51.6161, 7.5255), "kamen": (51.5936, 7.6639),
+    "bergkamen": (51.6161, 7.6297), "castrop-rauxel": (51.5528, 7.3127), "hamm": (51.6739, 7.8152),
+    "gelsenkirchen": (51.5177, 7.0857), "essen": (51.4556, 7.0116), "schwerte": (51.4461, 7.5636),
+    "selm": (51.6989, 7.4697), "werne": (51.6647, 7.6336), "datteln": (51.6544, 7.3411),
+    "waltrop": (51.6197, 7.3978), "holzwickede": (51.5075, 7.6258), "fröndenberg": (51.4772, 7.7675),
+    "herdecke": (51.4014, 7.4317), "wetter": (51.3883, 7.3953), "herten": (51.5961, 7.1358),
+    "iserlohn": (51.3748, 7.6949), "arnsberg": (51.3956, 8.0636), "münster": (51.9607, 7.6261),
+}
+
+_geo_cache = {}      # Schlüssel -> [lat, lon, genau]
+_geo_fail = {"n": 0, "aus": False}
+
+
+def lade_geocache():
+    if os.path.exists(GEO_FILE):
+        try:
+            with open(GEO_FILE, encoding="utf-8") as f:
+                _geo_cache.update(json.load(f))
+        except Exception:
+            pass
+
+
+def speichere_geocache():
+    os.makedirs("docs", exist_ok=True)
+    with open(GEO_FILE, "w", encoding="utf-8") as f:
+        json.dump(_geo_cache, f, ensure_ascii=False, indent=0, sort_keys=True)
+
+
+def bereinige_schulname(name: str) -> str:
+    t = STOP.split(name.split(" - ")[0])[0].replace(",", " ")
+    return " ".join(w for w in t.split() if w.lower() not in NOISE).strip()
+
+
+def kandidaten(schulname: str, ort: str) -> list:
+    """Suchanfragen von genau nach grob."""
+    out = []
+    if schulname.lower().startswith("zentrum für schulpraktische"):
+        return [f"ZfsL {ort}", f"Zentrum für schulpraktische Lehrerausbildung {ort}, {ort}"]
+    w = bereinige_schulname(schulname).split()
+    for k in range(len(w), 0, -1):
+        t = " ".join(w[:k])
+        if k < len(w) and len(t) < 8:
+            break
+        q = f"{t}, {ort}"
+        if q not in out:
+            out.append(q)
+    return out
+
+
+def nominatim(query: str):
+    """Ein Treffer als (lat, lon) oder None. Behandelt Blockaden mit Backoff."""
+    if _geo_fail["aus"]:
+        return None
+    for versuch in range(3):
+        try:
+            r = requests.get(
+                "https://nominatim.openstreetmap.org/search",
+                params={"q": query, "format": "json", "limit": 1, "countrycodes": "de"},
+                headers={"User-Agent": GEO_UA, "Accept-Language": "de"},
+                timeout=15,
+            )
+            time.sleep(1.2)  # Nutzungsregel: max. 1 Anfrage/s
+            if r.status_code == 200:
+                _geo_fail["n"] = 0
+                data = r.json()
+                return (float(data[0]["lat"]), float(data[0]["lon"])) if data else None
+            print(f"    Nominatim HTTP {r.status_code} bei '{query}'")
+        except Exception as e:
+            print(f"    Nominatim-Fehler bei '{query}': {str(e)[:80]}")
+        time.sleep(3 * (versuch + 1))
+    _geo_fail["n"] += 1
+    if _geo_fail["n"] >= 4:
+        _geo_fail["aus"] = True
+        print("    ⚠ Nominatim blockiert – weiteres Geocoding in diesem Lauf übersprungen")
+    return None
+
+
+def koordinaten_fuer_stelle(schulname: str, ort: str):
+    """Gibt (lat, lon, genau) zurück; genau=True = Schule gefunden, False = nur Ortsmitte."""
+    key = f"{schulname}|{ort}".lower()
     if key in _geo_cache:
-        return _geo_cache[key]
-    try:
-        r = requests.get(
-            "https://nominatim.openstreetmap.org/search",
-            params={
-                "q": query,
-                "format": "json",
-                "limit": 1,
-                "countrycodes": "de",
-                "addressdetails": 0,
-            },
-            headers={"User-Agent": "STELLA-NRW-Scraper/6.0 (schulstellen@nrw)"},
-            timeout=12,
-        )
-        data = r.json()
-        if data:
-            result = (float(data[0]["lat"]), float(data[0]["lon"]))
-            _geo_cache[key] = result
-            time.sleep(1.1)  # Nominatim fair-use: max 1 req/s
-            return result
-    except Exception as e:
-        print(f"    Geo-Fehler '{query}': {e}")
-    _geo_cache[key] = (None, None)
-    time.sleep(0.5)
-    return None, None
-
-
-def koordinaten_fuer_stelle(schulname: str, ort: str) -> tuple:
-    """
-    Versucht in dieser Reihenfolge:
-    1. Schulname + Ort + NRW
-    2. Schulname + NRW
-    3. Nur Ort + NRW
-    """
+        lat, lon, genau = _geo_cache[key]
+        return lat, lon, genau
     if schulname and ort:
-        # Schulname bereinigen (Kürzel wie "Städt." entfernen stört manchmal)
-        lat, lon = geo_suche(f"{schulname}, {ort}, Nordrhein-Westfalen")
-        if lat:
-            return lat, lon
-        # Fallback: nur erste Wörter des Schulnamens
-        kurzname = " ".join(schulname.split()[:4])
-        lat, lon = geo_suche(f"{kurzname}, {ort}, Nordrhein-Westfalen")
-        if lat:
-            return lat, lon
-
-    if ort:
-        lat, lon = geo_suche(f"{ort}, Nordrhein-Westfalen")
-        if lat:
-            return lat, lon
-
-    return None, None
+        for q in kandidaten(schulname, ort):
+            res = nominatim(q)
+            if res:
+                _geo_cache[key] = [res[0], res[1], True]
+                return res[0], res[1], True
+    ortkey = f"ort|{ort}".lower()
+    if ortkey in _geo_cache:
+        lat, lon, _ = _geo_cache[ortkey]
+        return lat, lon, False
+    res = nominatim(f"{ort}, Nordrhein-Westfalen") if ort else None
+    if res:
+        _geo_cache[ortkey] = [res[0], res[1], False]
+        return res[0], res[1], False
+    if ort.lower() in ORTE:
+        return ORTE[ort.lower()][0], ORTE[ort.lower()][1], False
+    return None, None, False
 
 
 # ── HTTP ──────────────────────────────────────────────────────────────────────
@@ -223,9 +281,10 @@ def parse_ergebnisseite(soup, kategorie_id):
             "besoldung":    besoldung,
             "besetzung":    besetzung,
             "frist":        frist,
-            "url":          detail_url,
+            "url":          STELLA_URL,
             "kategorie":    kategorie_id,
             "lat":          None,
+            "geo_genau":    False,
             "lon":          None,
             "first_seen":   None,
         }
@@ -352,22 +411,23 @@ def scrape_schulbereich(session, url):
 
 # ── Geocoding aller relevanten Stellen ───────────────────────────────────────
 
-def geocodiere_alle(stellen, kategorien=("schulstellen", "zfsl")):
-    """
-    Geocodiert jede Stelle einzeln mit Schulname + Ort.
-    Nutzt Cache um doppelte Anfragen zu vermeiden.
-    """
-    print("\n🗺  Geocoding (Schulen + ZfsL)…")
-    relevant = [s for s in stellen if s["kategorie"] in kategorien]
-    print(f"  {len(relevant)} Stellen zu geocodieren")
+def ist_grundschule(s) -> bool:
+    t = f"{s['titel']} {s['schulname']} {s['beschreibung']}".lower()
+    return "grundschul" in t or "primarstufe" in t
 
+
+def geocodiere_alle(stellen, kategorien=("schulstellen", "zfsl")):
+    """Grundschulen werden auf der Website ausgeblendet und deshalb nicht geocodiert."""
+    print("\n🗺  Geocoding (Schulen + ZfsL)…")
+    lade_geocache()
+    relevant = [s for s in stellen if s["kategorie"] in kategorien and not ist_grundschule(s)]
+    print(f"  {len(relevant)} Stellen (ohne Grundschulen), {len(_geo_cache)} Einträge im Cache")
     for i, s in enumerate(relevant):
-        lat, lon = koordinaten_fuer_stelle(s["schulname"], s["ort"])
-        s["lat"] = lat
-        s["lon"] = lon
-        status = f"{lat:.4f}, {lon:.4f}" if lat else "nicht gefunden"
-        name   = (s["schulname"] or s["ort"])[:50]
-        print(f"  [{i+1}/{len(relevant)}] {name}: {status}")
+        lat, lon, genau = koordinaten_fuer_stelle(s["schulname"], s["ort"])
+        s["lat"], s["lon"], s["geo_genau"] = lat, lon, genau
+        status = f"{lat:.4f}, {lon:.4f} ({'Schule' if genau else 'Ortsmitte'})" if lat else "nicht gefunden"
+        print(f"  [{i+1}/{len(relevant)}] {(s['schulname'] or s['ort'])[:45]}: {status}")
+    speichere_geocache()
 
 
 # ── first_seen ────────────────────────────────────────────────────────────────
@@ -376,7 +436,8 @@ def lade_first_seen():
     if os.path.exists(SEEN_FILE):
         try:
             with open(SEEN_FILE, encoding="utf-8") as f:
-                return json.load(f)
+                # alte URL-basierte Schlüssel verwerfen
+                return {k: v for k, v in json.load(f).items() if not k.startswith("http")}
         except Exception:
             pass
     return {}
@@ -387,7 +448,11 @@ def speichere_first_seen(mapping):
         json.dump(mapping, f, ensure_ascii=False, indent=2)
 
 def stelle_key(s):
-    return s["url"] or (s["titel"] + "|" + s["ort"])
+    """Inhaltsbasiert, unabhängig von sitzungsgebundenen URLs."""
+    basis = "|".join([s["kategorie"], s["titel"], s["schulname"], s["ort"],
+                      s["besoldung"], s["beschreibung"][:120]])
+    return hashlib.sha1(basis.encode("utf-8")).hexdigest()[:16]
+
 
 def setze_first_seen(stellen, mapping):
     heute = date.today().isoformat()
